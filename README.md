@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="logo.png" alt="WindyAOSP logo" width="180" height="180">
+  <img src="logo.png" alt="WindyDroid logo" width="320">
 </p>
 
-# WindyAOSP
+# WindyDroid
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![AOSP 12](https://img.shields.io/badge/AOSP-12%20(android--12.0.0_r34)-orange.svg)](#)
@@ -10,7 +10,7 @@
 
 实验性的 AOSP 定制 Android 操作系统。为 [EasyDroid](https://github.com/Windy-Xiaofei/EasyDroid)（Windows 桌面 Android 模拟器）提供系统镜像，后续计划适配真机。
 
-**一句话：EasyDroid 负责「跑」，WindyAOSP 负责「系统」。**
+**一句话：EasyDroid 负责「跑」，WindyDroid 负责「系统」。**
 
 本仓库存的是 AOSP 的**定制源码与配置**——设备树、源码补丁、构建清单、品牌资源；
 构建产物（镜像）通过 **GitHub Releases** 发布，见下方「获取镜像」。
@@ -26,17 +26,25 @@
 - **品牌定制**：自绘开机动画、默认壁纸、产品化 build.prop
 - **源头裁剪**：`local_manifests/easydroid-trim.xml` 剪掉内核预编译与上游 CI 工具，省 2-4GB
 
-### crosvm 兼容（virtio-gpu）
+### crosvm 原生图形栈（ANGLE + Vulkan）
 
-默认图形栈绑定 QEMU/goldfish 专有通道，在 crosvm 下 SurfaceFlinger 会崩在
-`no suitable EGLConfig found`。本仓库改为 **virtio-gpu + minigbm**：
+早期配置在 crosvm 下会崩在 `no suitable EGLConfig found`：AOSP 的 `libEGL_emulation`
+是 QEMU/goldfish 专用通道，crosvm 没有实现那套 pipe 协议。本仓库改用 **crosvm 官方
+的 cuttlefish 图形栈**：
 
-- `patches/easydroid-crosvm-graphics.json` 设置 `ro.boot.qemu.gltransport.name`，
-  让 goldfish-opengl 走 virtio-gpu 而非 `/dev/goldfish_pipe`
-- 产品改为 `gralloc.minigbm` / `mapper@4.0-impl.minigbm` /
-  `allocator@4.0-service.minigbm` / `hwcomposer.drm_minigbm`
-  （与 Cuttlefish 相同组合，只依赖 `/dev/dri/renderD128`）
-- 可用内核参数覆盖：`androidboot.qemu.gltransport.name=virtio-gpu-pipe`
+- `ro.hardware.egl=angle` + `libEGL_angle` / `libGLESv2_angle`：OpenGL ES 1.1 / 2.0 / 3.1
+- `ro.hardware.vulkan=pastel` + `vulkan.pastel`：Vulkan 1.2，提供 `VK_KHR_android_surface`
+- `hwcomposer.ranchu`：`GuestComposer` 做 **GPU 合成**，`DrmPresenter` 输出到 virtio-gpu DRM
+- `gralloc.minigbm` / `mapper@4.0-impl.minigbm`：只依赖 `/dev/dri/renderD128`
+- 传输走 **virtio-gpu 原生 context**（`androidboot.qemu.gltransport.name=virtio-gpu`），
+  不再依赖 goldfish pipe
+
+**多分辨率**：`hwservicemanager.external.displays`，每 5 个数一组
+`(id,width,height,dpi,flag)`，每组一个 display：
+
+```
+hwservicemanager.external.displays=1,1920,1080,320,0,2,1280,720,320,0
+```
 
 ### KernelSU（可选 root）
 
@@ -90,10 +98,13 @@ docs/
 
 现成镜像发布在 GitHub Releases，每个 Release 附 `SHA256SUMS`：
 
+> **AMD 用户下载 `libndk` 版；Intel 用户下载 `houdini` 版。**
+> 两个版本除转译层外完全相同（都带 KernelSU、GApps 安装器、crosvm 图形栈）。
+
 | 资产 | 转译层 | 适用主机 |
 | --- | --- | --- |
-| `EasyDroid-aosp12-libndk.tar.xz` | libndk | AMD CPU |
-| `EasyDroid-aosp12-houdini.tar.xz` | houdini | Intel CPU |
+| `EasyDroid-aosp12-libndk.tar.xz` | libndk（Google） | **AMD CPU** |
+| `EasyDroid-aosp12-houdini.tar.xz` | houdini（Intel） | **Intel CPU** |
 
 下载后解压到 EasyDroid 的图像目录，EasyDroid 自动识别
 `kernel-ranchu` / `system.img` / `vendor.img` / `product.img` / `userdata.img`。
@@ -106,29 +117,15 @@ sha256sum -c SHA256SUMS   # 或 Get-FileHash 逐个比对
 
 ---
 
-## 从源码构建
-
-完整教程见 [docs/build-aosp12.md](docs/build-aosp12.md)。要点：
-
-1. **同步源码**：`repo init`（TUNA 镜像，`android-12.0.0_r34`）→ `repo sync -j16`
-2. **铺设备树**：把 `device/` 复制进 AOSP checkout 的 `device/easydroid/`
-3. **配置转译层**：把 `houdini11.zip` / `ndk11.zip` 放进 `nb_research/`
-4. **打补丁**：应用 `patches/easydroid-launcher.json`
-5. **构建**：`lunch easydroid_x86_64-userdebug && m`
-
-推荐配置：Debian 13 / WSL2，20+ 核、24GB+ RAM、120GB+ 磁盘，ccache 加速二次构建。
-
----
-
 ## 与 EasyDroid 的关系
 
 ```
                 构建 (远端 Linux)                    运行 (Windows)
-WindyAOSP ────────────────► 镜像 (GitHub Release) ────► EasyDroid
+WindyDroid ───────────────► 镜像 (GitHub Release) ────► EasyDroid
 设备树/补丁/品牌                 tar.xz + SHA256SUMS           QEMU/crosvm 启动
 ```
 
-- **WindyAOSP**：系统的「源头」，产出镜像
+- **WindyDroid**：系统的「源头」，产出镜像
 - **EasyDroid**：系统的「消费者」，只下载并运行镜像
 
 ---
