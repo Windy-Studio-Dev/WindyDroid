@@ -248,3 +248,39 @@ drmIoctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &drm_rc_blob);
 替换预编译模块。注意该树无 blob 支持，但 ASG 已改用 PIPE_BUFFER +
 ATTACH_BACKING，不再依赖 blob。
 
+## 硬件 Vulkan：fence 死锁已修复（重大突破）
+
+用内核树（`5b153f18`）源码重编的 `virtio-gpu.ko` + `virtio_dma_buf.ko` 替换预编译
+（`6a14bda94ee6`）后，**ASG fence 死锁彻底解决**：
+
+```
+allocator@3.0-service: ping returned. context ring and buffer sizes 12288 1048576
+surfaceflinger:        ping returned. context ring and buffer sizes 12288 1048576
+EBUSY 计数: 0
+```
+
+旧预编译驱动 fence 不 signal 的假设得到证实。配套修复（本轮全部验证生效）：
+
+1. **virtio-gpu.ko 重编**（内核树源码）→ fence signal 正常，ASG ping 返回真实大小
+2. **zram 禁用**（`init.ranchu.rc` swapon_all 注释 + `fstab.ranchu` zram 行注释）
+   → 修复 `do_swap_page` 内核 panic（低内存 + zram 在 crosvm 下崩溃）
+3. **sensors hals.conf 清空** → 修复 sensors multihal SIGABRT（依赖 /dev/goldfish_pipe）
+4. **ro.sf.lcd_density=320 + ro.opengles.version=196610** 补进设备树 → SurfaceFlinger
+   不再报 "lcd_density must be defined"
+
+## 剩余问题（下一轮）
+
+第三个 ASG 流（EGL render thread，context 6）创建失败：
+
+```
+[drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1200 (command 0x207)
+[gfxstream] failed to ping ASG instance on context 6 resource 0: ASG not found
+```
+
+- `0x207` = RESOURCE_CREATE_3D，crosvm 返回 ERR_UNSPEC(0x1200)
+- 前两个 ASG 资源（allocator id=2、surfaceflinger id=3，1060864 PIPE_BUFFER）成功
+- 第三个同规格资源创建失败 → resp_resid=0 → ping 失败 → RenderEngine 卡在
+  "Threaded RenderEngine with SkiaGL Backend" → Watchdog 杀 system_server
+- 方向：gfxstream `VirtioGpuResource::Create` 对第三个资源失败的原因
+  （疑似资源 ID 分配/冲突），或 guest 内核 virtio-gpu 资源 ID 复用
+
