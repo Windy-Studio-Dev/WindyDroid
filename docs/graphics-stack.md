@@ -132,3 +132,35 @@ cmake --build <gfxstream>/build -j 8
 注意两点：用 **clang-cl** 而不是 cl（GNU 扩展）；MSVC STL 要求 Clang 19+，
 用 `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` 绕过。
 
+## ASG ping 与 hostmem 的完整链路
+
+guest 的 `AddressSpaceStream` 创建流程（`createVirtioGpuAddressSpaceStream`）：
+
+1. `virtgpu_address_space_create_context_with_subdevice` — 建 ASG context
+2. `ping_with_response(ASG_GET_RING)` — 期望 `size` 返回 ring 大小
+3. `ping_with_response(ASG_GET_BUFFER)` — 期望 `size` 返回 buffer 大小
+4. `ping_with_response(ASG_SET_VERSION)` — 期望 `metadata` 返回 hostmem id
+5. `allocate_hostmem(ringSize + bufferSize, hostmemId)`
+
+host 侧对应实现分布在：
+
+- `host/virtio_gpu_frontend.cpp` — 命令分发（`processAddressSpaceCommand`）
+- `host/virtio_gpu_context.cpp` — `PingAddressSpaceGraphicsInstance`
+- `host/address_space/address_space_graphics.cpp` — `perform()`，真正处理
+  `ASG_GET_RING` / `ASG_GET_BUFFER` / `ASG_SET_VERSION` / `ASG_GET_CONFIG`
+
+**上游版本的缺口**：`processAddressSpaceCommand` 没有处理
+`GFXSTREAM_CONTEXT_PING_WITH_RESPONSE`（0x1003），落到 `default` 直接返回成功，
+guest 读到的 `size` 全是 0，于是 `hostmem size: 0` → `resource create v2` 返回
+ENOSPC。
+
+本仓库的实现补上了这个分支：把 `gfxstreamContextPing` 头之后的负载当作
+`AddressSpaceDevicePingInfo` 转发给 ASG 设备，再把结果回写。因为 guest 的
+`address_space_ping` 比 host 的 `AddressSpaceDevicePingInfo` 小，回写时只拷贝
+实际存在的字节数（`metadata` / `size` 是两者共有的前两个 64 位字段）。
+
+**仍未解决**：guest 用 `resourceId=2` 做 ping，但 ASG 实例是随
+`GFXSTREAM_CONTEXT_CREATE(resourceId=10)` 注册的，而资源 10 在 host 侧从未创建
+（`ASG coherent resource 10 not found`）。这需要 guest 内核
+`goldfish_address_space.ko` 的资源 ID 约定，或对应版本的驱动源码才能对齐。
+
