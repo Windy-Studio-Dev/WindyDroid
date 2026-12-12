@@ -72,6 +72,19 @@ system 分区。Play 商店与 GMS 必须在 `/system/priv-app` 且权限白名�
 
 ---
 
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [架构](docs/architecture.md) | 镜像组成、启动链路、与 EasyDroid 的关系 |
+| [图形栈](docs/graphics-stack.md) | ANGLE / Vulkan / minigbm / GuestComposer，多分辨率，自编 gfxstream |
+| [从零构建](docs/build-aosp12.md) | AOSP 12 完整构建教程 |
+| [已知问题](docs/known-issues.md) | 当前版本的限制与状态 |
+| [更新日志](CHANGELOG.md) | 版本变更记录 |
+| [参与贡献](CONTRIBUTING.md) | 提交规范与 PR 流程 |
+
+---
+
 ## 项目结构
 
 ```
