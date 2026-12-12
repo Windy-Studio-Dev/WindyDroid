@@ -1,0 +1,392 @@
+diff --git a/shared/GoldfishAddressSpace/include/goldfish_address_space.h b/shared/GoldfishAddressSpace/include/goldfish_address_space.h
+index 1012629..97c7b67 100644
+--- a/shared/GoldfishAddressSpace/include/goldfish_address_space.h
++++ b/shared/GoldfishAddressSpace/include/goldfish_address_space.h
+@@ -204,6 +204,12 @@ bool virtgpu_address_space_allocate_hostmem(
+     uint64_t hostmem_id,
+     struct address_space_virtgpu_hostmem_info* hostmem_info_out);
+ 
++bool virtgpu_address_space_map_hostmem(
++    address_space_handle_t fd,
++    size_t size,
++    uint64_t hostmem_id,
++    struct address_space_virtgpu_hostmem_info* hostmem_info_out);
++
+ // Ping with response
+ bool virtgpu_address_space_ping_with_response(
+     struct address_space_virtgpu_info* info,
+diff --git a/shared/GoldfishAddressSpace/include/goldfish_address_space_android.impl b/shared/GoldfishAddressSpace/include/goldfish_address_space_android.impl
+index 7c570cd..fc7ef9c 100644
+--- a/shared/GoldfishAddressSpace/include/goldfish_address_space_android.impl
++++ b/shared/GoldfishAddressSpace/include/goldfish_address_space_android.impl
+@@ -599,17 +599,24 @@ bool virtgpu_address_space_create_context_with_subdevice(
+     uint32_t subdevice_type,
+     struct address_space_virtgpu_info* info_out) {
+ 
+-    // response page
++    // The buffer passed to GFXSTREAM_CONTEXT_CREATE doubles as the ASG
++    // ring + write buffer in the new gfxstream protocol. It must be at least
++    // kAsgConsumerRingStorageSize (sizeof(asg_ring_storage) == 12288) plus
++    // kAsgWriteBufferSize (1 MiB), otherwise the host aborts with
++    // "External address size too small".
++    const size_t kAsgCombinedSize = 12288 + (1024 * 1024);
++
++    // response page (also serves as the ring + write buffer storage)
+     drm_virtgpu_resource_create create = {
+         .target     = PIPE_BUFFER,
+         .format     = VIRGL_FORMAT_R8_UNORM,
+         .bind       = VIRGL_BIND_CUSTOM,
+-        .width      = 4096,
++        .width      = 12288u + (1024u * 1024u),
+         .height     = 1U,
+         .depth      = 1U,
+         .array_size = 0U,
+-        .size       = 4096,
+-        .stride     = 4096,
++        .size       = 12288u + (1024u * 1024u),
++        .stride     = 12288u + (1024u * 1024u),
+     };
+ 
+     int ret = drmIoctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
+@@ -631,7 +638,7 @@ bool virtgpu_address_space_create_context_with_subdevice(
+     }
+ 
+     void* ptr = static_cast<unsigned char*>(
+-            mmap64(nullptr, 4096, PROT_WRITE, MAP_SHARED, fd, map.offset));
++            mmap64(nullptr, kAsgCombinedSize, PROT_WRITE, MAP_SHARED, fd, map.offset));
+ 
+     if (ptr == MAP_FAILED) {
+         ALOGE("%s: failed with %d mmap'ing command response buffer (%s)\n",
+@@ -647,10 +654,17 @@ bool virtgpu_address_space_create_context_with_subdevice(
+     ALOGD("%s: resp bo: %u resid %u mapped %p\n", __func__,
+             create.bo_handle, create.res_handle, ptr);
+ 
+-    // Context creation command
++    // Context creation command.
++    //
++    // EasyDroid fix: the host (gfxstream) interprets the second word as the
++    // resource id of the response buffer we just created and mapped -- NOT the
++    // subdevice type. Sending subdevice_type here made the host look for a
++    // nonexistent resource ("ASG coherent resource 10 not found"), so the ASG
++    // instance was never created, ASG_GET_RING / ASG_GET_BUFFER returned 0, and
++    // the follow-up hostmem blob allocation (size 0) failed with ENOSPC.
+     uint32_t words[] = {
+         kVirtioGpuAddressSpaceContextCreateWithSubdevice,
+-        subdevice_type,
++        create.res_handle,
+     };
+ 
+     drm_virtgpu_execbuffer execbuffer = {
+@@ -718,6 +732,41 @@ bool virtgpu_address_space_allocate_hostmem(
+     return true;
+ }
+ 
++bool virtgpu_address_space_map_hostmem(
++    address_space_handle_t fd,
++    size_t size,
++    uint64_t hostmem_id,
++    struct address_space_virtgpu_hostmem_info* hostmem_info_out) {
++
++    // EasyDroid: the ASG host owns the ring/buffer allocation and returns its
++    // resource id. Creating a blob from the guest side needs
++    // DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, which the stock virtio-gpu module
++    // rejects with ENOSPC before any virtio command is emitted. Mapping the
++    // existing blob avoids that path entirely.
++    struct drm_virtgpu_map_blob map_blob;
++    memset(&map_blob, 0, sizeof(map_blob));
++    map_blob.handle = (uint32_t)hostmem_id;
++
++    int res = drmIoctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_MAP_BLOB, &map_blob);
++    if (res) {
++        ALOGE("%s: Failed to map hostmem blob: sterror: %s errno: %d\n", __func__,
++              strerror(errno), errno);
++        return false;
++    }
++
++    void* directMappedAddr = mmap64(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
++                                    map_blob.offset);
++    if (directMappedAddr == MAP_FAILED || !directMappedAddr) {
++        ALOGE("%s: mmap of hostmem blob failed: %s\n", __func__, strerror(errno));
++        return false;
++    }
++
++    hostmem_info_out->id = hostmem_id;
++    hostmem_info_out->bo = 0;
++    hostmem_info_out->ptr = directMappedAddr;
++    return true;
++}
++
+ uint64_t buildu64(uint32_t lo, uint32_t hi) {
+     uint64_t res = (uint64_t)lo;
+     uint64_t hi64 = (uint64_t)hi;
+diff --git a/shared/GoldfishAddressSpace/include/virtio_gpu_next.h b/shared/GoldfishAddressSpace/include/virtio_gpu_next.h
+index cf674a9..014a68e 100644
+--- a/shared/GoldfishAddressSpace/include/virtio_gpu_next.h
++++ b/shared/GoldfishAddressSpace/include/virtio_gpu_next.h
+@@ -65,3 +65,18 @@ struct drm_virtgpu_resource_create_blob {
+ #define DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB              \
+         DRM_IOWR(DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_CREATE_BLOB,   \
+                         struct drm_virtgpu_resource_create_blob)
++
++/* EasyDroid: map a blob that the host already created, without creating a new
++ * one. The ASG host allocates the ring/buffer itself and hands the guest a
++ * resource id; the guest only needs to map it. */
++#define DRM_VIRTGPU_RESOURCE_MAP_BLOB 0x0b
++
++struct drm_virtgpu_map_blob {
++    uint32_t handle;
++    uint32_t pad;
++    int64_t offset;
++};
++
++#define DRM_IOCTL_VIRTGPU_RESOURCE_MAP_BLOB                 \
++        DRM_IOWR(DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_MAP_BLOB,      \
++                        struct drm_virtgpu_map_blob)
+diff --git a/system/OpenglSystemCommon/AddressSpaceStream.cpp b/system/OpenglSystemCommon/AddressSpaceStream.cpp
+index 84d635a..0621b61 100644
+--- a/system/OpenglSystemCommon/AddressSpaceStream.cpp
++++ b/system/OpenglSystemCommon/AddressSpaceStream.cpp
+@@ -225,27 +225,12 @@ AddressSpaceStream* createVirtioGpuAddressSpaceStream(size_t ignored_bufSize) {
+ 
+     ALOGD("%s: hostmem size: %zu\n", __func__, hostmem_alloc_size);
+ 
+-    struct address_space_virtgpu_hostmem_info hostmem_info;
+-    if (!virtgpu_address_space_allocate_hostmem(
+-            handle,
+-            hostmem_alloc_size,
+-            hostmem_id,
+-            &hostmem_info)) {
+-        ALOGE("AddressSpaceStream::create failed (alloc hostmem)\n");
+-        virtgpu_address_space_close(handle);
+-        return nullptr;
+-    }
+-
+-    request.metadata = ASG_GET_CONFIG;
+-    if (!virtgpu_address_space_ping_with_response(
+-        &virtgpu_info, &request)) {
+-        ALOGE("AddressSpaceStream::create failed (get config)\n");
+-        virtgpu_address_space_close(handle);
+-        return nullptr;
+-    }
+-
+-    char* ringPtr = (char*)hostmem_info.ptr;
+-    char* bufferPtr = ((char*)hostmem_info.ptr) + sizeof(struct asg_ring_storage);
++    // EasyDroid: with the new gfxstream protocol the CONTEXT_CREATE buffer
++    // already IS the ring + write buffer storage (see create_context_with_subdevice).
++    // No separate hostmem blob is needed; the ring sits at the start of the
++    // mapped buffer and the write buffer right after the ring storage.
++    char* ringPtr = (char*)virtgpu_info.resp_mapped_ptr;
++    char* bufferPtr = ringPtr + sizeof(struct asg_ring_storage);
+ 
+     struct asg_context context =
+         asg_context_create(
+diff --git a/system/OpenglSystemCommon/VirtioGpuPipeStream.cpp b/system/OpenglSystemCommon/VirtioGpuPipeStream.cpp
+index 6143bd5..765bec8 100644
+--- a/system/OpenglSystemCommon/VirtioGpuPipeStream.cpp
++++ b/system/OpenglSystemCommon/VirtioGpuPipeStream.cpp
+@@ -71,6 +71,10 @@ VirtioGpuPipeStream::~VirtioGpuPipeStream()
+     free(m_buf);
+ }
+ 
++// Bounded host-wait budgets (see waitForHost below).
++static constexpr int kWaitShortMs = 200;      // per command chunk
++static constexpr int kWaitHandshakeMs = 2000; // pipe handshake in connect()
++
+ int VirtioGpuPipeStream::connect(const char* serviceName)
+ {
+     if (m_fd < 0) {
+@@ -142,7 +146,8 @@ int VirtioGpuPipeStream::connect(const char* serviceName)
+         }
+     }
+ 
+-    wait();
++    // The handshake must not race the host: give it a generous window.
++    waitForHost(kWaitHandshakeMs);
+ 
+     if (serviceName) {
+         writeFully(serviceName, strlen(serviceName) + 1);
+@@ -151,6 +156,13 @@ int VirtioGpuPipeStream::connect(const char* serviceName)
+         std::string pipeStr(kPipeString);
+         writeFully(kPipeString, sizeof(kPipeString));
+     }
++
++    // Do not return until the host has consumed the handshake. The caller reads
++    // the host's reply (the GL extension string) immediately afterwards; without
++    // this the read can beat the host and hand back the bytes we just wrote,
++    // which is exactly how "Unrecognized GLES max version string in extensions:
++    // pipe:opengles" appeared and why EGL then failed to find any config.
++    waitForHost(kWaitHandshakeMs);
+     return 0;
+ }
+ 
+@@ -342,6 +354,48 @@ void VirtioGpuPipeStream::wait() {
+     m_writtenPos = 0;
+ }
+ 
++// Polling variant, used only when the transfer window wraps.
++//
++// crosvm never retires this command buffer, so the blocking wait() above burns
++// the kernel's full 15 s timeout on every wrap and starves every rendering
++// client (SurfaceFlinger's EGL fence, hwui's nSyncAndDrawFrame, ...). It is
++// deliberately NOT used from connect(): the pipe handshake string must not be
++// written into a buffer the host may still be reading, which is what broke EGL
++// initialisation when the non-blocking form was used there.
++void VirtioGpuPipeStream::waitNonBlocking() {
++    waitForHost(kWaitShortMs);
++}
++
++// Bounded poll for the host to retire the command buffer.
++//
++// crosvm's blocking DRM_IOCTL_VIRTGPU_WAIT never returns before the kernel's 15 s
++// timeout, so the blocking form cannot be used on any hot path. But returning
++// immediately is also wrong: the host consumes the command buffer
++// asynchronously, and reading a response before it has done so returns the bytes
++// this guest just wrote (which is how the GL handshake ended up reporting
++// "Unrecognized GLES max version string in extensions: pipe:opengles").
++//
++// So poll with VIRTGPU_WAIT_NOWAIT and a 1 ms sleep, up to `timeoutMs`. This
++// gives the host time to make progress without ever paying the 15 s timeout.
++void VirtioGpuPipeStream::waitForHost(int timeoutMs) {
++    struct drm_virtgpu_3d_wait waitcmd;
++    memset(&waitcmd, 0, sizeof(waitcmd));
++    waitcmd.handle = m_virtio_bo;
++    waitcmd.flags = VIRTGPU_WAIT_NOWAIT;
++
++    for (int elapsed = 0; elapsed < timeoutMs; ++elapsed) {
++        if (drmIoctl(m_fd, DRM_IOCTL_VIRTGPU_WAIT, &waitcmd) == 0) {
++            break;
++        }
++        if (errno != EBUSY) {
++            ERR("VirtioGpuPipeStream: VIRTGPU_WAIT failed with %d (%s)\n", errno, strerror(errno));
++            break;
++        }
++        ::usleep(1000);
++    }
++    m_writtenPos = 0;
++}
++
+ ssize_t VirtioGpuPipeStream::transferToHost(const void* buffer, size_t len) {
+     size_t todo = len;
+     size_t done = 0;
+@@ -356,7 +410,7 @@ ssize_t VirtioGpuPipeStream::transferToHost(const void* buffer, size_t len) {
+         size_t toXfer = todo > kTransferBufferSize ? kTransferBufferSize : todo;
+ 
+         if (toXfer > (kTransferBufferSize - m_writtenPos)) {
+-            wait();
++            waitNonBlocking();
+         }
+ 
+         memcpy(virtioPtr + m_writtenPos, readPtr, toXfer);
+@@ -395,7 +449,11 @@ ssize_t VirtioGpuPipeStream::transferFromHost(void* buffer, size_t len) {
+     unsigned char* readPtr = reinterpret_cast<unsigned char*>(buffer);
+ 
+     if (m_writtenPos) {
+-        wait();
++        // crosvm never retires this command buffer: a blocking wait here costs
++        // the kernel's full 15 s timeout per call, and this runs for every GL
++        // command response read (i.e. every frame). The transfer ioctl below is
++        // processed synchronously by the host, so polling is enough.
++        waitNonBlocking();
+     }
+ 
+     while (done < len) {
+@@ -416,7 +474,9 @@ ssize_t VirtioGpuPipeStream::transferFromHost(void* buffer, size_t len) {
+             return (ssize_t)ret;
+         }
+ 
+-        wait();
++        // DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST is synchronous: by the time it
++        // returns the host has filled the buffer, so no retire wait is needed.
++        waitNonBlocking();
+ 
+         memcpy(readPtr, virtioPtr, toXfer);
+ 
+diff --git a/system/OpenglSystemCommon/VirtioGpuPipeStream.h b/system/OpenglSystemCommon/VirtioGpuPipeStream.h
+index 91c76fc..2cfd97c 100644
+--- a/system/OpenglSystemCommon/VirtioGpuPipeStream.h
++++ b/system/OpenglSystemCommon/VirtioGpuPipeStream.h
+@@ -53,6 +53,8 @@ public:
+ private:
+     // sync. Also resets the write position.
+     void wait();
++    void waitNonBlocking();
++    void waitForHost(int timeoutMs);
+ 
+     // transfer to/from host ops
+     ssize_t transferToHost(const void* buffer, size_t len);
+diff --git a/system/hwc2/Device.cpp b/system/hwc2/Device.cpp
+index 24df956..3247ee6 100644
+--- a/system/hwc2/Device.cpp
++++ b/system/hwc2/Device.cpp
+@@ -37,7 +37,13 @@ static int CloseHook(hw_device_t* dev) {
+ }
+ 
+ bool IsCuttlefish() {
+-  return android::base::GetProperty("ro.hardware.vulkan", "") == "pastel";
++  // The guest composer is the one that composes on the GPU and presents through
++  // DRM (GuestComposer + DrmPresenter), which is what a virtio-gpu guest needs.
++  // Cuttlefish selects it through ro.hardware.vulkan=pastel; EasyDroid selects
++  // it explicitly with ro.hardware.hwc=guest because it keeps the goldfish
++  // vulkan HAL (vulkan.ranchu) instead of cuttlefish's vulkan.pastel.
++  return android::base::GetProperty("ro.hardware.vulkan", "") == "pastel" ||
++         android::base::GetProperty("ro.hardware.hwc", "") == "guest";
+ }
+ 
+ }  // namespace
+diff --git a/system/hwc2/GuestComposer.cpp b/system/hwc2/GuestComposer.cpp
+index 33ad32e..bee394b 100644
+--- a/system/hwc2/GuestComposer.cpp
++++ b/system/hwc2/GuestComposer.cpp
+@@ -399,10 +399,21 @@ HWC2::Error GuestComposer::createDisplays(
+ 
+   std::vector<DisplayConfig> displayConfigs;
+ 
+-  error = getDisplayConfigsFromDeviceConfig(&displayConfigs);
+-  if (error != HWC2::Error::None) {
+-    ALOGE("%s failed to get display configs from device config", __FUNCTION__);
+-    return error;
++  // cuttlefish::GetDeviceConfig() dereferences a device-config proto that only
++  // exists on a cuttlefish device; on EasyDroid there is none and the call
++  // segfaults inside libcuttlefish_device_config_proto. Only ask for it when we
++  // really are cuttlefish; otherwise every display comes from
++  // hwservicemanager.external.displays below.
++  // Only real cuttlefish has a device-config proto. Keying this off
++  // ro.hardware.vulkan is wrong: EasyDroid sets that to "pastel" too (it uses
++  // the pastel Vulkan HAL) but has no cuttlefish device config, and
++  // GetDeviceConfig() segfaults. Use our own marker instead.
++  if (android::base::GetProperty("ro.hardware.hwc", "") != "guest") {
++    error = getDisplayConfigsFromDeviceConfig(&displayConfigs);
++    if (error != HWC2::Error::None) {
++      ALOGE("%s failed to get display configs from device config", __FUNCTION__);
++      return error;
++    }
+   }
+ 
+   error = getDisplayConfigsFromSystemProp(&displayConfigs);
+diff --git a/system/vulkan_enc/ResourceTracker.cpp b/system/vulkan_enc/ResourceTracker.cpp
+index 2e89e28..ae81afe 100644
+--- a/system/vulkan_enc/ResourceTracker.cpp
++++ b/system/vulkan_enc/ResourceTracker.cpp
+@@ -1265,6 +1265,13 @@ public:
+             { "VK_KHR_external_memory_capabilities", 1},
+             { "VK_KHR_external_semaphore_capabilities", 1},
+ #endif
++            // Android WSI. The host (Windows Vulkan) has no
++            // VK_KHR_android_surface, so it never appears in the host list, but
++            // gfxstream implements the Android surface on the guest side. Without
++            // advertising these, ANGLE's Vulkan display fails with
++            // "Extension not supported: VK_KHR_android_surface".
++            { "VK_KHR_surface", 25 },
++            { "VK_KHR_android_surface", 6 },
+         };
+ 
+         for (auto& anbExtProp: anbExtProps) {
+@@ -1392,6 +1399,8 @@ public:
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+             { "VK_ANDROID_native_buffer", 7 },
+ #endif
++            // Swapchain support for the Android WSI path above.
++            { "VK_KHR_swapchain", 70 },
+ #ifdef VK_USE_PLATFORM_FUCHSIA
+             { "VK_KHR_external_memory", 1 },
+             { "VK_KHR_external_semaphore", 1 },
