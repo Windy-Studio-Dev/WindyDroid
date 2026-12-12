@@ -47,3 +47,88 @@ crosvm 的 gfxstream 后端依赖 `libgfxstream_backend.dll`。AOSP 自带的是
 其 C API（`gfxstream_backend_*` / `pipe_virgl_renderer_*`）与 crosvm 0.1.90 使用的
 rutabaga 期望的旧 API（`stream_renderer_*`）存在差异，本项目通过一层兼容层适配，
 并修正了新旧 API 之间 `renderer_flags` bit5 的极性差异（旧：USE_VK，新：NO_VK）。
+
+## Vulkan 传输：必须是 `virtio-gpu-asg`
+
+guest 的 Vulkan 编码器 `libvulkan_enc` 并不走普通 `virtio-gpu`，它依赖
+**Goldfish Address Space（ASG）** 共享内存传输：
+
+```
+/dev/goldfish_address_space
+/dev/goldfish_sync
+```
+
+因此内核命令行必须是：
+
+```
+androidboot.qemu.gltransport.name=virtio-gpu-asg
+```
+
+用 `virtio-gpu` 或 `virtio-gpu-pipe` 时，`libvulkan_enc` 会静默失败，
+表现为 `vkEnumeratePhysicalDevices` 返回 0，ANGLE 报
+`VK_ERROR_INITIALIZATION_FAILED`（外层看起来是 `no suitable EGLConfig found`）。
+
+改用 ASG 后可以观察到：
+
+```
+D goldfish-address-space: virtgpu_address_space_create_context_with_subdevice:
+    resp bo: 1 resid 3 mapped 0x7cbbe7935000
+```
+
+即 context 创建与 BO 映射成功。
+
+## host 侧必须开启的 renderer flags
+
+crosvm 的 `GpuParameters` 在 Windows 上不会把 `external_blob` / `system_blob`
+传给 gfxstream，需要在 `devices/src/virtio/gpu/mod.rs` 里强制：
+
+```rust
+.set_use_external_blob(true)
+.set_use_system_blob(true)
+```
+
+对应 gfxstream 的 `STREAM_RENDERER_FLAGS_USE_EXTERNAL_BLOB`(bit6) 与
+`USE_SYSTEM_BLOB`(bit7)。
+
+## host 侧必须开启的 feature：VulkanAllocateHostMemory
+
+guest 的 Vulkan HAL 用 hostmem 分配环形缓冲与命令缓冲。host 若未开启该 feature：
+
+```
+E goldfish-address-space: virtgpu_address_space_allocate_hostmem:
+    Failed to resource create v2: No space left on device (errno 28)
+```
+
+随后 `GFXSTREAM_CONTEXT_CREATE` 会因资源未注册而失败：
+
+```
+E [virtio_gpu_frontend.cpp(214)] ASG coherent resource 10 not found
+```
+
+该 feature 在 `google/gfxstream` 的 `host/features/include/gfxstream/host/features.h`
+里定义，`BoolFeatureInfo` 构造默认 `false`，需要改成默认 `true`（或加带初始值的重载）。
+
+## 关于 gfxstream 版本
+
+AOSP 树里的 `device/generic/vulkan-cereal` 是**新 API**（`gfxstream_backend_init` /
+`pipe_virgl_renderer_*`），与 crosvm 0.1.90 使用的旧 API（`stream_renderer_*`）不兼容，
+且不含 `VulkanAllocateHostMemory`。
+
+**`google/gfxstream` 上游仓库**同时具备两者，是唯一可行的源码：
+
+- 旧 API：`host/virtio_gpu_gfxstream_renderer.cpp` 导出 33 个 `stream_renderer_*`
+- 新 feature：`host/features/.../features.h`
+
+构建方式（Windows）：
+
+```powershell
+cmake -S <gfxstream> -B <gfxstream>/build -G Ninja `
+      -DCMAKE_C_COMPILER=clang-cl.exe -DCMAKE_CXX_COMPILER=clang-cl.exe `
+      -DBUILD_STANDALONE=ON `
+      "-DCMAKE_CXX_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+cmake --build <gfxstream>/build -j 8
+```
+
+注意两点：用 **clang-cl** 而不是 cl（GNU 扩展）；MSVC STL 要求 Clang 19+，
+用 `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` 绕过。
+
