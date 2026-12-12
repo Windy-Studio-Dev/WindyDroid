@@ -213,3 +213,38 @@ drmIoctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &drm_rc_blob);
 结论：镜像里运行的 virtio-gpu 驱动与 `kernel-src/common` 的源码不一致，
 需要先把这个差异查清，才能定位 ENOSPC 的确切分支。
 
+## 硬件 Vulkan 攻坚进展（最新）
+
+自编 `google/gfxstream` 上游源码（clang-cl，240/240 零失败）后，逐一修复了
+新旧协议的全部差异：
+
+1. **CONTEXT_CREATE 字段语义**：guest 发的是 `subdevice_type`（=10），host 期望
+   `resourceId`。修复：guest 改发 `create.res_handle`（resp buffer 资源 ID）。
+2. **resp buffer 大小**：新协议要求 CONTEXT_CREATE 的资源 ≥ ring+buffer
+   （12288 + 1 MiB），旧 guest 只建 4096 字节。修复：guest 放大到 1060864 字节。
+3. **VirtioGpuResource::Map**：只支持 blob 内存，不支持 ATTACH_BACKING 的
+   PIPE_BUFFER。修复：backing iovec 时直接返回 iov 的 HVA。
+4. **VulkanAllocateHostMemory**：默认关闭导致 hostmem 分配 ENOSPC。
+   修复：`features.h` 里 `BoolFeatureInfo` 增加带初始值的重载，该特性默认 true。
+5. **PING_WITH_RESPONSE（0x1003）**：上游完全没实现，落到 default 返回成功但
+   不写响应。修复：实现该 opcode，并把响应写回 guest mmap 的 resp buffer
+   （`VirtioGpuContext` 保存每个 ASG 资源的 resp HVA）。
+
+**已验证工作**：
+- host 选中真实 GPU：`NVIDIA GeForce GTX 1060 3GB, Vulkan 1.4.312`
+- `VkEmulation` 初始化：`externalMemoryMode: OpaqueWin32`
+- ASG context 创建：`resp bo: 1 resid 2 mapped ...`，CONTEXT_CREATE 与 PING 的
+  resourceId 一致
+- crosvm 侧 fence 完整链路：`fence_encode` 写回 flags=0x1 + fence_id，
+  `fence_decide` 显示 completed == fence_id 立即放回 descriptor
+
+**最后一个阻塞**：guest 的 `DRM_IOCTL_VIRTGPU_WAIT`（等 resp buffer 的 fence）
+始终 EBUSY。crosvm 侧 fence 已正确写回，但 guest 内核没有 signal fence。
+根因指向**预编译的 `virtio-gpu.ko`（`scmversion=g6a14bda94ee6`）**与内核树
+（`5b153f18`）的 fence 处理差异。
+
+下一步：用 `kernel/common @ 5b153f18` 源码重编 `virtio-gpu.ko`（该树的
+`virtgpu_vq.c` 有完整的 `dequeue_ctrl_func → fence_event_process` 链路），
+替换预编译模块。注意该树无 blob 支持，但 ASG 已改用 PIPE_BUFFER +
+ATTACH_BACKING，不再依赖 blob。
+
