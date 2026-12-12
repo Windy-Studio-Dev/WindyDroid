@@ -39,6 +39,11 @@
 - 传输走 **virtio-gpu 原生 context**（`androidboot.qemu.gltransport.name=virtio-gpu`），
   不再依赖 goldfish pipe
 
+> **当前状态**：这套图形栈已让系统在 crosvm 下走到 `BOOT_COMPLETED`
+> （SurfaceFlinger、SystemUI、Launcher 全部正常起来，无 Watchdog 重启）。
+> OpenGL ES 由 ANGLE 提供；Vulkan 目前经由 `vulkan.pastel`（SwiftShader）。
+> 硬件 Vulkan（gfxstream → 宿主 GPU，经过自编的 `gfxstream_backend.dll`）正在推进中。
+
 **多分辨率**：`hwservicemanager.external.displays`，每 5 个数一组
 `(id,width,height,dpi,flag)`，每组一个 display：
 
@@ -135,7 +140,8 @@ WindyDroid ───────────────► 镜像 (GitHub Relea
 - [x] AOSP 12 设备树 + 品牌定制
 - [x] ARM 转译层（libndk / houdini）
 - [x] 镜像 GitHub Release 发布
-- [ ] crosvm 后端直载启动（替代 QEMU）
+- [x] crosvm 后端直载启动（`BOOT_COMPLETED` 已验证）
+- [ ] crosvm 硬件 Vulkan（自编 gfxstream 后端）
 - [ ] 真机适配（骁龙平台）
 
 ---
