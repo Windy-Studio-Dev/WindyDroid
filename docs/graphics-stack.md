@@ -183,3 +183,33 @@ guest 内核模块 `goldfish_address_space.ko`（预编译，`scmversion=g6a14bd
 要打通这一环，需要与 `6a14bda94ee6` 对应的内核模块源码（含 virtio-ASG 实现），
 或换用与该模块版本匹配的 guest 镜像。
 
+## hostmem 的真实实现路径
+
+`virtgpu_address_space_allocate_hostmem` 不在内核模块里，而在用户态静态库
+`libGoldfishAddressSpace`（`shared/GoldfishAddressSpace/include/goldfish_address_space_android.impl`）：
+
+```c
+drm_rc_blob.blob_mem   = VIRTGPU_BLOB_MEM_HOST;   // == VIRTGPU_BLOB_MEM_HOST3D == 2
+drm_rc_blob.blob_flags = VIRTGPU_BLOB_FLAG_MAPPABLE;
+drm_rc_blob.blob_id    = hostmem_id;
+drm_rc_blob.size       = size;
+drmIoctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &drm_rc_blob);
+```
+
+失败即 `abort()`，这就是分配器服务 SIGABRT 的来源。
+
+已确认的前提条件都满足：
+
+- guest 内核：`[drm] features: +virgl +edid +resource_blob +host_visible`、
+  `Host memory window: 0x400000000 +0x200000000`
+- crosvm：`features()` 无条件声明 `VIRTIO_GPU_F_RESOURCE_BLOB`，
+  `GpuCommand::decode` 也处理 `VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB`
+- 但全量扫描 1600 万行 host 日志，**没有任何 `ResourceCreateBlob` 命令到达**
+
+即 ioctl 在 guest 内核内部就返回了 ENOSPC，从未发出 virtio 命令。
+而当前构建用的 `kernel/common @ 5b153f18` 里，`virtgpu_drm.h` **没有 BLOB 相关定义**、
+`virtgpu_object.c` 也没有 blob 创建代码——与运行日志中的 `+resource_blob` 矛盾。
+
+结论：镜像里运行的 virtio-gpu 驱动与 `kernel-src/common` 的源码不一致，
+需要先把这个差异查清，才能定位 ENOSPC 的确切分支。
+
