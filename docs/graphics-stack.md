@@ -164,3 +164,22 @@ ENOSPC。
 （`ASG coherent resource 10 not found`）。这需要 guest 内核
 `goldfish_address_space.ko` 的资源 ID 约定，或对应版本的驱动源码才能对齐。
 
+## 剩余阻塞的精确来源
+
+guest 内核模块 `goldfish_address_space.ko`（预编译，`scmversion=g6a14bda94ee6`，
+`vermagic=5.10.43-android12-9-00007-g5b153f189546`）中的 virtio-ASG 实现，
+比 `kernel/common-modules/virtual-device` 的公开分支（`android12-5.10` /
+`android13-5.10`）都要新——后者的 `goldfish_address_space.c` 只有 QEMU 的 PCI 版本，
+没有 `virtgpu_address_space_*`。
+
+因此它的资源 ID 约定无法从公开源码确认：
+
+- `GFXSTREAM_CONTEXT_CREATE` 携带 `resourceId=10`
+- `GFXSTREAM_CONTEXT_PING_WITH_RESPONSE` 携带 `resourceId=2`
+
+而 host 侧 `mResources` 只有 2、3（由 `RESOURCE_CREATE_3D` 创建），资源 10 从未出现，
+导致 ASG 实例注册失败、后续 ping 全部 `ASG not found`。
+
+要打通这一环，需要与 `6a14bda94ee6` 对应的内核模块源码（含 virtio-ASG 实现），
+或换用与该模块版本匹配的 guest 镜像。
+
