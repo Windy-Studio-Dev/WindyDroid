@@ -160,7 +160,10 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.config.low_ram=false \
     persist.sys.usb.config=adb \
     ro.adb.secure=0 \
-    ro.logd.size=1M
+    service.adb.tcp.port=5555 \
+    ro.logd.size=1M \
+    ro.sf.lcd_density=320 \
+    ro.opengles.version=196610
 
 
 # ---------------------------------------------------------------------------
@@ -191,14 +194,27 @@ PRODUCT_PROPERTY_OVERRIDES += \
 PRODUCT_PACKAGES := $(filter-out \
     android.hardware.graphics.allocator@3.0-service \
     android.hardware.graphics.mapper@3.0-impl-ranchu \
-    hwcomposer.ranchu \
     ,$(PRODUCT_PACKAGES))
 
+# EasyDroid: use goldfish's HostComposer (hwcomposer.ranchu without
+# ro.hardware.hwc=guest) instead of hwcomposer.drm_minigbm.
+#
+# HostComposer presents through gfxstream itself (HostConnection over ASG), which
+# is the path the Android emulator has always used and the only one that
+# produces frames for crosvm's gfxstream backend. GuestComposer was tried first
+# and is wrong here: it presents via DrmPresenter -> DRM scanout, which needs the
+# guest kernel to emit SET_SCANOUT/RESOURCE_FLUSH. That never happened, so
+# SurfaceFlinger composited nothing and the window stayed black even though the
+# GPU stack was working. drm_minigbm drives DRM/KMS directly and cannot find a
+# valid mode on crosvm's virtio-gpu (SurfaceFlinger: getDisplayAttribute
+# BadConfig -> display permanently disconnected -> VSYNC wait forever ->
+# Watchdog kills system_server). GuestComposer composes on the GPU through
+# gfxstream and presents via DrmPresenter, which is the virtio-gpu path.
 PRODUCT_PACKAGES += \
     android.hardware.graphics.allocator@4.0-service.minigbm \
     android.hardware.graphics.mapper@4.0-impl.minigbm \
     android.hardware.graphics.composer@2.3-impl \
-    hwcomposer.drm_minigbm \
+    hwcomposer.ranchu \
     gralloc.minigbm
 
 # ro.hardware.gralloc / hwcomposer are read by the graphics HAL loader and by
@@ -206,6 +222,17 @@ PRODUCT_PACKAGES += \
 # in init.rc so the value is present before any HAL starts.
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.hardware.gralloc=minigbm \
-    ro.hardware.hwcomposer=drm_minigbm
+    ro.hardware.hwcomposer=ranchu \
+    ro.hardware.hwc=guest \
+    ro.hardware.vulkan=ranchu
+
+# GuestComposer builds its display list ONLY from this property
+# (GuestComposer::getDisplayConfigsFromSystemProp). Leaving it empty makes
+# createDisplays() produce zero displays, so SurfaceFlinger aborts with
+# "Missing internal display after registering composer callback".
+#
+# Format: id,width,height,dpiX,dpiY per display, comma separated, groups of 5.
+PRODUCT_PROPERTY_OVERRIDES += \
+    hwservicemanager.external.displays=0,1280,720,160,160
 
 PRODUCT_SHIPPING_API_LEVEL := 31
