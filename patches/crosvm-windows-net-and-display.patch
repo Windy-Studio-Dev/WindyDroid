@@ -1,0 +1,755 @@
+warning: in the working copy of '.cargo/config.toml', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'Cargo.toml', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'devices/src/virtio/gpu/mod.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'devices/src/virtio/gpu/parameters.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'devices/src/virtio/gpu/virtio_gpu.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'gpu_display/src/gpu_display_win/surface.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'gpu_display/src/gpu_display_win/window_manager.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'gpu_display/src/gpu_display_win/window_procedure_thread.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'net_util/src/slirp/sys/windows/handler.rs', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'third_party/libslirp-rs/src/context.rs', CRLF will be replaced by LF the next time Git touches it
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index e923193..846b8cc 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -27,5 +27,5 @@ rustflags = [
+ [env]
+ 
+ # The downstream can use these environment variables to set the gfxstream libraries search path.
+-GFXSTREAM_PATH_DEBUG = ""
+-GFXSTREAM_PATH_RELEASE = ""
++GFXSTREAM_PATH_DEBUG = "D:\\crosvm-exp\\gfxstream-lib"
++GFXSTREAM_PATH_RELEASE = "D:\\crosvm-exp\\gfxstream-lib"
+diff --git a/Cargo.toml b/Cargo.toml
+index 1c5131b..71e799e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -235,6 +235,13 @@ windows = { version = "0.61.1" }
+ ## Default features of crosvm. This selection is somewhat arbitrary for historical reasons.
+ default = ["audio", "balloon", "document-features", "gpu", "qcow", "usb", "libvda-stub", "net", "slirp", "virtio_wl"]
+ 
++## EasyDroid: let the guest reach services on the host through slirp.
++##
++## Without this, `Slirp::new` passes `disable_access_to_host = true` and the
++## guest cannot connect to 10.0.2.2 at all, which makes any host<->guest channel
++## (adb, file transfer, our own control socket) impossible.
++guest-to-host-net-loopback = ["net_util/guest-to-host-net-loopback"]
++
+ ## Enables packaging compatibility with sandboxed AppImage
+ appimage = ["jail/appimage"]
+ 
+diff --git a/devices/src/virtio/gpu/mod.rs b/devices/src/virtio/gpu/mod.rs
+index 59fefe7..92ba913 100644
+--- a/devices/src/virtio/gpu/mod.rs
++++ b/devices/src/virtio/gpu/mod.rs
+@@ -331,6 +331,13 @@ where
+     Q: QueueReader + Send + Clone + 'static,
+ {
+     RutabagaFenceHandler::new(move |completed_fence: RutabagaFence| {
++        base::info!(
++            "fence_handler: fence_id={} flags={:#x} ctx={} ring={}",
++            completed_fence.fence_id,
++            completed_fence.flags,
++            completed_fence.ctx_id,
++            completed_fence.ring_idx
++        );
+         let mut signal = false;
+ 
+         if let Some(ref fence_handler_resources) = *fence_handler_resources.lock() {
+@@ -431,6 +438,16 @@ impl Frontend {
+     ) -> VirtioGpuResult {
+         self.virtio_gpu.force_ctx_0();
+ 
++        {
++            // EasyDroid: trace resource traffic so the ASG hostmem path can be
++            // followed end to end.
++            let dbg = format!("{:?}", cmd);
++            if dbg.starts_with("Resource") || dbg.starts_with("Ctx") {
++                let short: String = dbg.chars().take(120).collect();
++                base::info!("gpu cmd: {}", short);
++            }
++        }
++
+         match cmd {
+             GpuCommand::GetDisplayInfo(_) => Ok(GpuResponse::OkDisplayInfo(
+                 self.virtio_gpu.display_info().to_vec(),
+@@ -451,8 +468,28 @@ impl Frontend {
+                     flags: 0,
+                 };
+ 
+-                self.virtio_gpu
+-                    .resource_create_3d(resource_id, resource_create_3d)
++                base::info!(
++                    "resource_create_3d: id={} target={} format={} bind={:#x} w={} h={} d={} array={} levels={} samples={} flags={:#x}",
++                    resource_id,
++                    resource_create_3d.target,
++                    resource_create_3d.format,
++                    resource_create_3d.bind,
++                    resource_create_3d.width,
++                    resource_create_3d.height,
++                    resource_create_3d.depth,
++                    resource_create_3d.array_size,
++                    resource_create_3d.last_level,
++                    resource_create_3d.nr_samples,
++                    resource_create_3d.flags
++                );
++                let r = self
++                    .virtio_gpu
++                    .resource_create_3d(resource_id, resource_create_3d);
++                match &r {
++                    Ok(_) => base::info!("resource_create_3d: id={} OK", resource_id),
++                    Err(e) => base::error!("resource_create_3d: id={} failed: {:?}", resource_id, e),
++                }
++                r
+             }
+             GpuCommand::ResourceUnref(info) => {
+                 self.virtio_gpu.unref_resource(info.resource_id.to_native())
+@@ -475,7 +512,14 @@ impl Frontend {
+                     info.r.height.to_native(),
+                     info.offset.to_native(),
+                 );
+-                self.virtio_gpu.transfer_write(0, resource_id, transfer)
++                let offset = transfer.offset;
++                let result = self.virtio_gpu.transfer_write(0, resource_id, transfer);
++                if result.is_ok() {
++                    // See transfer_write: goldfish pipes handshake through an
++                    // ordinary 2D transfer of the pipe name.
++                    self.virtio_gpu.answer_pipe_handshake(mem, resource_id, offset);
++                }
++                result
+             }
+             GpuCommand::ResourceAttachBacking(info) => {
+                 let available_bytes = reader.available_bytes();
+@@ -525,6 +569,7 @@ impl Frontend {
+                 .virtio_gpu
+                 .get_capset(info.capset_id.to_native(), info.capset_version.to_native()),
+             GpuCommand::CtxCreate(info) => {
++                base::info!("CtxCreate ctx_id={} name_len={}", info.hdr.ctx_id.to_native(), info.nlen.to_native());
+                 let context_name: Option<String> = String::from_utf8(info.debug_name.to_vec()).ok();
+                 self.virtio_gpu.create_context(
+                     info.hdr.ctx_id.to_native(),
+@@ -556,8 +601,28 @@ impl Frontend {
+                     flags: info.flags.to_native(),
+                 };
+ 
+-                self.virtio_gpu
+-                    .resource_create_3d(resource_id, resource_create_3d)
++                base::info!(
++                    "R3D: id={} target={} format={} bind={:#x} w={} h={} d={} array={} levels={} samples={} flags={:#x}",
++                    resource_id,
++                    resource_create_3d.target,
++                    resource_create_3d.format,
++                    resource_create_3d.bind,
++                    resource_create_3d.width,
++                    resource_create_3d.height,
++                    resource_create_3d.depth,
++                    resource_create_3d.array_size,
++                    resource_create_3d.last_level,
++                    resource_create_3d.nr_samples,
++                    resource_create_3d.flags
++                );
++                let r = self
++                    .virtio_gpu
++                    .resource_create_3d(resource_id, resource_create_3d);
++                match &r {
++                    Ok(_) => base::info!("R3D: id={} OK", resource_id),
++                    Err(e) => base::error!("R3D: id={} FAILED {:?}", resource_id, e),
++                }
++                r
+             }
+             GpuCommand::TransferToHost3d(info) => {
+                 let ctx_id = info.hdr.ctx_id.to_native();
+@@ -576,8 +641,15 @@ impl Frontend {
+                     offset: info.offset.to_native(),
+                 };
+ 
+-                self.virtio_gpu
+-                    .transfer_write(ctx_id, resource_id, transfer)
++                let offset = transfer.offset;
++                let result = self.virtio_gpu.transfer_write(ctx_id, resource_id, transfer);
++                if result.is_ok() {
++                    // A goldfish/Android pipe handshake arrives as an ordinary
++                    // TransferToHost3d on a PIPE_BUFFER resource; answer it so the
++                    // guest's EGL can finish connecting.
++                    self.virtio_gpu.answer_pipe_handshake(mem, resource_id, offset);
++                }
++                result
+             }
+             GpuCommand::TransferFromHost3d(info) => {
+                 let ctx_id = info.hdr.ctx_id.to_native();
+@@ -607,6 +679,11 @@ impl Frontend {
+                 if cmd_size != 0 {
+                     let mut cmd_buf = vec![0; cmd_size];
+                     let ctx_id = info.hdr.ctx_id.to_native();
++                    base::info!(
++                        "submit3d: flags={:#x} fence={}",
++                        info.hdr.flags.to_native(),
++                        info.hdr.fence_id.to_native()
++                    );
+ 
+                     if reader.read_exact(&mut cmd_buf[..]).is_ok() {
+                         self.virtio_gpu
+@@ -741,12 +818,25 @@ impl Frontend {
+         let mut resp = Err(GpuResponse::ErrUnspec);
+         let mut gpu_cmd = None;
+         let mut len = 0;
++        {
++            // EasyDroid: peek the raw command type before decoding. A blob
++            // resource create (0x10c) that never reaches the handler is the
++            // difference between "the guest never sent it" and "we dropped it".
++            let raw = reader.peek_obj::<u32>().ok().map(u32::from_le);
++            if raw == Some(0x10c) {
++                base::error!("RAW CMD: VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB received");
++            }
++        }
+         match GpuCommand::decode(reader) {
+             Ok(cmd) => {
+                 resp = self.process_gpu_command(mem, cmd, reader);
+                 gpu_cmd = Some(cmd);
+             }
+-            Err(e) => debug!("descriptor decode error: {}", e),
++            Err(e) => {
++                let raw = 0u32;
++                let _ = raw;
++                base::error!("descriptor decode error: {}", e);
++            }
+         }
+ 
+         let mut gpu_response = match resp {
+@@ -793,6 +883,10 @@ impl Frontend {
+ 
+             // Prepare the response now, even if it is going to wait until
+             // fence is complete.
++            if flags & VIRTIO_GPU_FLAG_FENCE != 0 {
++                base::info!("fence_encode: flags={:#x} fence_id={} type={:?}",
++                    flags, fence_id, gpu_response);
++            }
+             match gpu_response.encode(flags, fence_id, ctx_id, ring_idx, writer) {
+                 Ok(l) => len = l,
+                 Err(e) => debug!("ctrl queue response encode error: {}", e),
+@@ -807,7 +901,14 @@ impl Frontend {
+                 // In case the fence is signaled immediately after creation, don't add a return
+                 // FenceDescriptor.
+                 let mut fence_state = self.fence_state.lock();
+-                if fence_id > *fence_state.completed_fences.get(&ring).unwrap_or(&0) {
++                let completed = *fence_state.completed_fences.get(&ring).unwrap_or(&0);
++                base::info!(
++                    "fence_decide: fence_id={} completed={} descs={}",
++                    fence_id,
++                    completed,
++                    fence_state.descs.len()
++                );
++                if fence_id > completed {
+                     fence_state.descs.push(FenceDescriptor {
+                         ring,
+                         fence_id,
+@@ -970,6 +1071,12 @@ fn build_rutabaga(
+         _ => RutabagaWsi::Surfaceless,
+     };
+ 
++    base::info!(
++        "gpu: building rutabaga: use_vulkan={:?} renderer_features={:?} capset_mask={:#x}",
++        gpu_parameters.use_vulkan,
++        gpu_parameters.renderer_features,
++        gpu_parameters.capset_mask
++    );
+     RutabagaBuilder::new(gpu_parameters.capset_mask, fence_handler)
+         .set_remote_capset_mask(gpu_parameters.remote_capset_mask)
+         .set_default_component(rutabaga_component)
+@@ -981,12 +1088,37 @@ fn build_rutabaga(
+         .set_use_surfaceless(gpu_parameters.renderer_use_surfaceless)
+         .set_use_vulkan(gpu_parameters.use_vulkan.unwrap_or_default())
+         .set_wsi(rutabaga_wsi)
+-        .set_use_external_blob(gpu_parameters.external_blob)
+-        .set_use_system_blob(gpu_parameters.system_blob)
++        // EasyDroid: the guest Vulkan HAL allocates its ring/cmd buffers with
++        // hostmem (resource_create_v2). gfxstream only wires that path up when
++        // STREAM_RENDERER_FLAGS_USE_EXTERNAL_BLOB is set, which on Windows was
++        // never propagated from GpuParameters, so the guest got ENOSPC and
++        // enumerated zero Vulkan physical devices.
++        .set_use_external_blob(true)
++        // EasyDroid: ASG hostmem allocations go through the system-blob path in
++        // the host renderer; without it the guest's resource_create_v2 never
++        // completes and eglInitialize hangs.
++        .set_use_system_blob(true)
+         .set_use_render_server(use_render_server)
+         .set_renderer_features(gpu_parameters.renderer_features.clone())
+         .set_server_descriptor(rutabaga_server_descriptor)
+         .build()
++        .map(|mut rutabaga| {
++            // virtio-gpu has a "default context" (ctx_id 0) that a guest uses when it
++            // does not exercise VIRTIO_GPU_F_CONTEXT_INIT. Linux's virtio_gpu driver
++            // submits on ctx 0 in that case, and the goldfish GLES client
++            // (VirtioGpuStream) relies on it. rutabaga only knows contexts that were
++            // created explicitly and rejects unknown ids with InvalidContextId, so
++            // those submissions were dropped, every EGL handshake came back empty and
++            // SurfaceFlinger aborted with "no suitable EGLConfig found".
++            //
++            // Creating ctx 0 up front makes the default-context path work. capset_id 0
++            // has no component mapping, so rutabaga falls back to default_component,
++            // which is the backend this GPU device was built for.
++            if let Err(e) = rutabaga.create_context(0, 0, Some("default")) {
++                warn!("failed to create the default rutabaga context: {e:?}");
++            }
++            rutabaga
++        })
+ }
+ 
+ impl Worker {
+diff --git a/devices/src/virtio/gpu/parameters.rs b/devices/src/virtio/gpu/parameters.rs
+index b61ba9c..f56b316 100644
+--- a/devices/src/virtio/gpu/parameters.rs
++++ b/devices/src/virtio/gpu/parameters.rs
+@@ -119,7 +119,12 @@ impl Default for GpuParameters {
+             pci_address: None,
+             pci_bar_size: (1 << 33),
+             udmabuf: false,
+-            capset_mask: 0,
++            // EasyDroid: gfxstream-vulkan capset (id 3, bit 3) must be
++            // advertised, otherwise the guest kernel reports
++            // "cap set 0: id 3, max-version 0" and drm_minigbm HWComposer
++            // cannot find a valid display config (BadConfig), leaving
++            // SurfaceFlinger stuck waiting for VSYNC forever.
++            capset_mask: 1 << 3,
+             remote_capset_mask: 0,
+             external_blob: false,
+             system_blob: false,
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+index 8cde493..b8498ce 100644
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -596,6 +596,9 @@ pub struct VirtioGpu {
+     udmabuf_driver: Option<UdmabufDriver>,
+     snapshot_scratch_directory: Option<PathBuf>,
+     deferred_snapshot_load: Option<VirtioGpuSnapshot>,
++    /// Context ids rutabaga already knows about, so `submit_command` can
++    /// create one on first use (see the comment there).
++    created_contexts: std::collections::HashSet<u32>,
+ }
+ 
+ // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
+@@ -705,6 +708,7 @@ impl VirtioGpu {
+             fixed_blob_mapping,
+             udmabuf_driver,
+             deferred_snapshot_load: None,
++            created_contexts: std::collections::HashSet::new(),
+             snapshot_scratch_directory,
+         })
+     }
+@@ -1151,6 +1155,101 @@ impl VirtioGpu {
+     }
+ 
+     /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.
++    /// Answers the goldfish/Android pipe handshake for a PIPE_BUFFER resource.
++    ///
++    /// The guest's libEGL_emulation opens its host connection by writing
++    /// "pipe:<name>\0" into a PIPE_BUFFER resource and then reading back the
++    /// host's capability string from the same buffer. crosvm has no Android pipe
++    /// device, so nothing ever answered: the guest read its own bytes back and
++    /// EGL aborted with "no suitable EGLConfig found, giving up".
++    ///
++    /// This detects the handshake and writes the reply the emulator renderer
++    /// would produce. The GL commands that follow are submitted through
++    /// CmdSubmit3d and handled by gfxstream, so only the handshake needs
++    /// emulating here.
++    pub fn answer_pipe_handshake(
++        &mut self,
++        mem: &GuestMemory,
++        resource_id: u32,
++        offset: u64,
++    ) -> bool {
++        const MAX_NAME: usize = 64;
++        const GL_CAPS: &str = concat!(
++            "GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_EGL_sync ",
++            "GL_OES_vertex_array_object GL_OES_texture_npot ",
++            "GL_EXT_texture_format_BGRA8888 ",
++            "ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ",
++            "ANDROID_EMU_vulkan ANDROID_EMU_gles_max_version_3_1"
++        );
++
++        let Some(resource) = self.resources.get(&resource_id) else {
++            return false;
++        };
++        let Some(iovecs) = resource.backing_iovecs.as_ref() else {
++            return false;
++        };
++        let Some((addr, len)) = iovecs.first().copied() else {
++            return false;
++        };
++        let start = GuestAddress(addr.0 + offset);
++        let avail = len.saturating_sub(offset as usize).min(MAX_NAME);
++        if avail < 6 {
++            return false;
++        }
++
++        let mut name = [0u8; MAX_NAME];
++        if mem.read_at_addr(&mut name[..avail], start).is_err() {
++            return false;
++        }
++        if !name.starts_with(b"pipe:") {
++            return false;
++        }
++        let end = name.iter().position(|b| *b == 0).unwrap_or(avail);
++        let pipe_name = String::from_utf8_lossy(&name[..end]).to_string();
++
++        let reply: &[u8] = if pipe_name.starts_with("pipe:opengles") {
++            GL_CAPS.as_bytes()
++        } else {
++            // Other pipes (e.g. pipe:GLProcessPipe) only need a successful ack.
++            &[]
++        };
++
++        let mut out = Vec::with_capacity(reply.len() + 1);
++        out.extend_from_slice(reply);
++        out.push(0);
++
++        // Write the reply the way the host renderer does: into the resource
++        // itself, so the guest's DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST picks it
++        // up. Writing to the guest physical pages is not enough because a
++        // PIPE_BUFFER resource can live in host-visible memory.
++        let transfer = Transfer3D {
++            x: 0,
++            y: 0,
++            z: 0,
++            w: out.len() as u32,
++            h: 1,
++            d: 1,
++            level: 0,
++            stride: out.len() as u32,
++            layer_stride: out.len() as u32,
++            offset: 0,
++        };
++        let iov = std::io::IoSlice::new(&out);
++        match self.rutabaga.transfer_write(0, resource_id, transfer, Some(iov)) {
++            Ok(()) => {
++                base::info!(
++                    "answered pipe handshake '{}' with {} byte(s)",
++                    pipe_name,
++                    reply.len()
++                );
++                true
++            }
++            Err(e) => {
++                base::error!("pipe handshake reply failed: {:?}", e);
++                false
++            }
++        }
++    }
+     pub fn transfer_write(
+         &mut self,
+         ctx_id: u32,
+@@ -1207,7 +1306,18 @@ impl VirtioGpu {
+                 Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);
+         }
+ 
+-        self.rutabaga.resource_create_blob(
++        base::info!(
++            "resource_create_blob: id={} ctx={} blob_mem={:?} blob_flags={:#x} blob_id={} size={} iovecs={:?}",
++            resource_id,
++            ctx_id,
++            resource_create_blob.blob_mem,
++            resource_create_blob.blob_flags,
++            resource_create_blob.blob_id,
++            resource_create_blob.size,
++            rutabaga_iovecs.as_ref().map(|v| v.len())
++        );
++
++        let blob_result = self.rutabaga.resource_create_blob(
+             ctx_id,
+             resource_id,
+             resource_create_blob,
+@@ -1219,7 +1329,12 @@ impl VirtioGpu {
+                 }
+                 .into()
+             }),
+-        )?;
++        );
++        match &blob_result {
++            Ok(_) => base::info!("resource_create_blob: id={} OK", resource_id),
++            Err(e) => base::error!("resource_create_blob: id={} failed: {:?}", resource_id, e),
++        }
++        blob_result?;
+ 
+         let guest_cpu_mappable =
+             (resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) != 0;
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 5e1f411..a027276 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -44,7 +44,7 @@ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayM
+ #[cfg(feature = "gfxstream_display")]
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
+-use super::window_manager::NoopWindowManager as WindowManager;
++use super::window_manager::WindowManager;
+ use super::window_message_processor::GeneralMessage;
+ use super::window_message_processor::SurfaceResources;
+ use super::window_message_processor::WindowMessage;
+@@ -177,16 +177,28 @@ impl Surface {
+             display_event_dispatcher,
+         );
+ 
++        let window_manager = WindowManager::new(
++            window,
++            &display_params.into(),
++            initial_host_viewport_size,
++            gpu_main_display_tube.clone(),
++        )
++        .context(CONTEXT_MESSAGE)?;
++
++        // EasyDroid: show the window only now that a surface is actually bound
++        // to it. Windows are created hidden (one per possible scanout, 16 of
++        // them), and without this call nothing ever makes the used one visible,
++        // so the guest renders into an invisible window and the user sees no
++        // picture at all. Showing here rather than at creation also keeps the
++        // 15 unused scanouts from popping up as permanently black windows.
++        if !display_params.hidden {
++            window.show();
++        }
++
+         Ok(Surface {
+             surface_id,
+             mouse_input,
+-            window_manager: WindowManager::new(
+-                window,
+-                &display_params.into(),
+-                initial_host_viewport_size,
+-                gpu_main_display_tube.clone(),
+-            )
+-            .context(CONTEXT_MESSAGE)?,
++            window_manager,
+             virtual_display_manager,
+             gpu_main_display_tube,
+             host_display,
+diff --git a/gpu_display/src/gpu_display_win/window_manager.rs b/gpu_display/src/gpu_display_win/window_manager.rs
+index f9ca33d..f9f1c86 100644
+--- a/gpu_display/src/gpu_display_win/window_manager.rs
++++ b/gpu_display/src/gpu_display_win/window_manager.rs
+@@ -2,35 +2,81 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++//! Sizes and positions the host window for a display surface.
++//!
++//! EasyDroid: upstream ships this as a no-op, which leaves every window at the
++//! 1x1 placeholder size it was created with. The guest renders correctly but
++//! into a one-pixel window, so the emulator looks like it never started. This
++//! implementation fits the window to the display's resolution inside the
++//! monitor's work area the first time a surface attaches.
++
+ use std::rc::Rc;
+ 
+-use anyhow::Result;
++use anyhow::{Context, Result};
+ use base::Tube;
++use euclid::{point2, size2, Rect};
+ 
+ use super::math_util::Size;
+ use super::surface::DisplayProperties;
+ use super::window::GuiWindow;
+ use super::window_message_processor::WindowPosMessage;
+ 
+-pub(crate) struct NoopWindowManager {}
++/// Margin kept between the window and the monitor edges, in pixels.
++const WINDOW_MARGIN: i32 = 64;
++
++pub(crate) struct WindowManager {
++    /// The display's logical resolution, used to size the window.
++    display_size: Size,
++}
+ 
+-impl NoopWindowManager {
+-    /// If initialized in fullscreen mode, we would use 16:9 aspect ratio when switching to windowed
+-    /// mode. Note that the caller should call `set_initial_window_pos()` after window messages can
+-    /// be routed to `WindowManager`.
++impl WindowManager {
+     pub fn new(
+         _window: &GuiWindow,
+-        _display_properties: &DisplayProperties,
++        display_properties: &DisplayProperties,
+         _initial_host_viewport_size: Size,
+         _gpu_main_display_tube: Option<Rc<Tube>>,
+     ) -> Result<Self> {
+-        Ok(Self {})
++        Ok(Self {
++            display_size: size2(
++                display_properties.window_width as i32,
++                display_properties.window_height as i32,
++            ),
++        })
+     }
+ 
+-    /// This should be called only after window messages can be routed to `WindowManager`, since we
+-    /// rely on them to properly set the host viewport size after resizing the window.
+-    pub fn set_initial_window_pos(&mut self, _window: &GuiWindow) -> Result<()> {
+-        Ok(())
++    /// Resize and centre the window inside the monitor's work area.
++    ///
++    /// Called once, after the message dispatcher is attached, so the `WM_SIZE`
++    /// this triggers is routed back to this `Surface` and the viewport is
++    /// recomputed from the real client area.
++    pub fn set_initial_window_pos(&mut self, window: &GuiWindow) -> Result<()> {
++        let monitor = window
++            .get_monitor_info()
++            .context("retrieve monitor info for the initial window size")?;
++
++        let work = monitor.work_rect;
++        let avail_w = work.size.width - WINDOW_MARGIN * 2;
++        let avail_h = work.size.height - WINDOW_MARGIN * 2;
++        let (disp_w, disp_h) = (self.display_size.width, self.display_size.height);
++        if disp_w <= 0 || disp_h <= 0 || avail_w <= 0 || avail_h <= 0 {
++            return Ok(());
++        }
++
++        // Fit while preserving the aspect ratio; never upscale past the
++        // display's own resolution (that only wastes pixels).
++        let scale = (avail_w as f64 / disp_w as f64).min(avail_h as f64 / disp_h as f64);
++        let width = ((disp_w as f64 * scale) as i32).clamp(1, disp_w);
++        let height = ((disp_h as f64 * scale) as i32).clamp(1, disp_h);
++
++        let origin_x = work.origin.x + (work.size.width - width) / 2;
++        let origin_y = work.origin.y + (work.size.height - height) / 2;
++
++        window.set_pos(
++            &Rect::new(point2(origin_x, origin_y), size2(width, height)),
++            // SWP_NOACTIVATE: do not steal focus from whatever the user was
++            // doing while the emulator boots.
++            winapi::um::winuser::SWP_NOACTIVATE,
++        )
+     }
+ 
+     pub fn handle_display_change(&mut self, _window: &GuiWindow) {}
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+index a66b438..c5ebfb1 100644
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -571,6 +571,12 @@ impl WindowProcedureThread {
+                     })?
+                     .as_str(),
+                 /* title */ Self::get_window_title().as_str(),
++                // EasyDroid: created hidden on purpose. crosvm makes one
++                // window per possible scanout (16), but the guest only ever
++                // uses scanout 0 unless it creates secondary displays. Showing
++                // them all at creation time produces 15 permanently black
++                // windows, so `Surface::new` shows exactly the window that a
++                // surface binds to (see the `show()` call there).
+                 /* dw_style */ WS_POPUP | WS_CLIPCHILDREN,
+                 // The window size and style can be adjusted later when `Surface` is created.
+                 &size2(1, 1),
+diff --git a/net_util/src/slirp/sys/windows/handler.rs b/net_util/src/slirp/sys/windows/handler.rs
+index 8413e8d..8f4539b 100644
+--- a/net_util/src/slirp/sys/windows/handler.rs
++++ b/net_util/src/slirp/sys/windows/handler.rs
+@@ -714,8 +714,7 @@ fn create_slirp_context(
+ 
+     let v6_host_addr = Ipv6Addr::new(0xfd13, 0x6246, 0x3218, 0x0001, 0, 0, 0, 2);
+     let v6_dns_addr = Ipv6Addr::new(0xfd13, 0x6246, 0x3218, 0x0001, 0, 0, 0, 3);
+-    Ok((
+-        Context::new(
++    let mut context = Context::new(
+             disable_access_to_host,
+             /* IPv4 enabled */
+             true,
+@@ -733,9 +732,31 @@ fn create_slirp_context(
+             /* virtual_network_dns_search_domains */ Vec::new(),
+             /* dns_server_domain_name */ None,
+             handler,
+-        )?,
+-        read_notifier,
+-    ))
++        )?;
++
++    // EasyDroid: expose a host TCP port to the guest so adb (and therefore any
++    // tooling built on it) can reach adbd, which listens on 5555 inside the
++    // guest. libslirp only forwards ports that were registered up front, and
++    // upstream crosvm never registers any - which is why `adb connect` had
++    // nothing to talk to on Windows.
++    //
++    // The port is taken from EASYDROID_ADB_PORT so several emulators can run at
++    // once; 5555 is the adbd default.
++    let adb_port: u16 = std::env::var("EASYDROID_ADB_PORT")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(5555);
++    match context.add_host_forward(
++        Ipv4Addr::LOCALHOST,
++        adb_port,
++        dhcp_start_addr,
++        adb_port,
++    ) {
++        Ok(()) => base::info!("slirp: forwarding 127.0.0.1:{adb_port} -> {dhcp_start_addr}:{adb_port}"),
++        Err(e) => base::warn!("slirp: failed to forward adb port: {e}"),
++    }
++
++    Ok((context, read_notifier))
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust-toolchain b/rust-toolchain
+index 526e32e..2754dd7 100644
+--- a/rust-toolchain
++++ b/rust-toolchain
+@@ -1,3 +1,3 @@
+ [toolchain]
+ channel = "1.88.0"
+-components = [ "rustfmt", "clippy", "llvm-tools-preview" ]
++components = [ "rustfmt", "clippy" ]
+diff --git a/third_party/libslirp-rs/src/context.rs b/third_party/libslirp-rs/src/context.rs
+index 11c12f4..509d814 100644
+--- a/third_party/libslirp-rs/src/context.rs
++++ b/third_party/libslirp-rs/src/context.rs
+@@ -84,6 +84,54 @@ pub struct Context<H> {
+     callback_handler: H,
+ }
+ 
++extern "C" {
++    /// Forward a host TCP/UDP port into the guest.
++    ///
++    /// Declared here rather than taken from `libslirp-sys` because the bindings
++    /// crate only exports the init/cleanup entry points.
++    fn slirp_add_hostfwd(
++        slirp: *mut Slirp,
++        is_udp: c_int,
++        host_addr: in_addr,
++        host_port: c_int,
++        guest_addr: in_addr,
++        guest_port: c_int,
++    ) -> c_int;
++}
++
++impl<H> Context<H> {
++    /// Forward `host_addr:host_port` to `guest_addr:guest_port` (TCP).
++    ///
++    /// Returns an error when libslirp refuses the rule - typically because the
++    /// host port is already taken by another listener.
++    pub fn add_host_forward(
++        &mut self,
++        host_addr: std::net::Ipv4Addr,
++        host_port: u16,
++        guest_addr: std::net::Ipv4Addr,
++        guest_port: u16,
++    ) -> std::io::Result<()> {
++        // SAFETY: `self.slirp` is a live context for the lifetime of `self`,
++        // and the addresses are plain values.
++        let ret = unsafe {
++            slirp_add_hostfwd(
++                self.slirp,
++                0, // TCP
++                host_addr.into(),
++                host_port as c_int,
++                guest_addr.into(),
++                guest_port as c_int,
++            )
++        };
++        if ret < 0 {
++            return Err(std::io::Error::other(format!(
++                "slirp_add_hostfwd failed for {host_addr}:{host_port} -> {guest_addr}:{guest_port}"
++            )));
++        }
++        Ok(())
++    }
++}
++
+ impl<H> Drop for Context<H> {
+     fn drop(&mut self) {
+         if !self.slirp.is_null() {
